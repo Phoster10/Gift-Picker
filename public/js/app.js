@@ -7,7 +7,7 @@ const $toasts = document.getElementById('toasts');
 const $overlay = document.getElementById('overlay');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-let sess = null, state = null, es = null, error = '', busy = false;
+let sess = null, state = null, pollTimer = 0, error = '', busy = false;
 let viewKey = '', lastRound = 0, connState = 'ok';
 let revealHold = false, pickBusy = false, peek = false, peekTimer = 0;
 let homeTab = null, form = { name: localStorage.getItem('giftdraw:name') || '', code: '' };
@@ -79,12 +79,16 @@ const icon = n => h('span', { class: 'ico', html: ICON[n] });
 // ---------- networking ----------
 function post(path, data) {
   return fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) })
-    .then(r => r.json().catch(() => ({})).then(j => { if (!r.ok) throw new Error(j.error || 'Something went wrong.'); return j; }),
-      () => { throw new Error('Could not reach the server. Check your connection.'); });
+    .then(r => r.json().catch(() => ({})).then(j => {
+      if (!r.ok) throw Object.assign(new Error(j.error || 'The game server isn’t responding.'), { status: r.status, fromGame: !!j.error });
+      return j;
+    }), () => { throw new Error('Could not reach the server. Check your connection.'); });
 }
 function act(path, extra) {
   error = '';
-  return post(path, Object.assign({ room: sess.room, pid: sess.pid }, extra || {}))
+  const mine = sess;
+  return post(path, Object.assign({ room: mine.room, pid: mine.pid }, extra || {}))
+    .then(j => { if (mine === sess) apply(j.state); return j; })
     .catch(e => { error = e.message; sound.error(); toast(e.message, 'bad'); render(); throw e; });
 }
 function enter(j) {
@@ -94,36 +98,38 @@ function enter(j) {
   connect();
 }
 function leave(msg) {
-  if (es) es.close(); es = null;
+  clearTimeout(pollTimer);
   localStorage.removeItem('giftdraw'); sess = null; state = null; revealHold = false;
-  seenPlayers.clear(); viewKey = '';
+  seenPlayers.clear(); viewKey = ''; connState = 'ok';
   history.replaceState(null, '', location.pathname);
   closeOverlay();
   if (msg) { error = msg; toast(msg, 'bad'); }
   render();
 }
+// Replies can arrive out of order, so only ever move to a newer version of the room.
+function apply(s) { if (s && (!state || s.v > state.v)) onState(s); }
+
+// The room is kept up to date by asking the server every so often.
+const POLL_MS = { lobby: 1500, drawing: 1200, done: 3000 };
 function connect() {
-  if (es) es.close();
-  es = new EventSource('/events?room=' + encodeURIComponent(sess.room) + '&pid=' + encodeURIComponent(sess.pid));
-  es.onmessage = e => { setConn('ok'); onState(JSON.parse(e.data)); };
-  es.onopen = () => setConn('ok');
-  es.addEventListener('kicked', () => leave('The host removed you from the room.'));
-  es.onerror = () => {
-    if (unloading) return;
-    setConn('lost');
-    if (es.readyState !== EventSource.CLOSED) return;      // browser is retrying by itself
-    // The stream was refused: find out whether the room is really gone or the network just blinked.
-    post('/api/check', { room: sess.room, pid: sess.pid }).then(
-      () => setTimeout(() => sess && connect(), 1500),
-      e => {
-        if (/reach the server/.test(e.message)) setTimeout(() => sess && connect(), 3000);
-        else leave(state ? 'That room no longer exists.' : 'Room not found. It may have expired.');
-      });
-  };
+  clearTimeout(pollTimer);
+  const mine = sess;
+  const again = ms => { if (mine !== sess) return; clearTimeout(pollTimer); pollTimer = setTimeout(connect, ms); };
+  post('/api/state', { room: mine.room, pid: mine.pid, v: state ? state.v : 0 }).then(j => {
+    if (mine !== sess) return;
+    setConn('ok'); apply(j.state);
+    if (!document.hidden) again(POLL_MS[state.status]);
+  }, e => {
+    if (mine !== sess) return;
+    if (e.fromGame && [403, 404, 410].includes(e.status)) {
+      return leave(e.status === 410 ? e.message : state ? 'That room no longer exists.' : 'Room not found. It may have expired.');
+    }
+    setConn('lost'); again(3000);
+  });
 }
-let unloading = false;
-window.addEventListener('pagehide', () => { unloading = true; if (es) es.close(); });
-window.addEventListener('pageshow', e => { unloading = false; if (e.persisted && sess) connect(); });
+// Hidden tabs stop asking, and catch up as soon as they're visible again.
+document.addEventListener('visibilitychange', () => { if (!sess) return; if (document.hidden) clearTimeout(pollTimer); else connect(); });
+window.addEventListener('pageshow', e => { if (e.persisted && sess) connect(); });
 function setConn(s) { if (s !== connState) { connState = s; renderTop(); } }
 
 // ---------- state transitions ----------
