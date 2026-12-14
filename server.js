@@ -1,13 +1,11 @@
 // Gift Draw - online Christmas gift pairing game.
-// Zero npm dependencies. Run: node server.js  (needs Node 18+)
-// Open http://localhost:3000  (set PORT to change).
-// The front end lives in ./public (Three.js is vendored in ./public/vendor).
-// On Vercel this file isn't used: public/ is served as static files and api/ handles the game.
+// The game runs in the players' browsers (see public/js/net.js), so this only serves ./public
+// for local play. Zero npm dependencies. Run: node server.js, then open http://localhost:3000
+// (set PORT to change). Any static host, such as Vercel, can serve ./public instead.
 
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { serve } = require('./lib/game');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC = path.join(__dirname, 'public');
@@ -36,10 +34,8 @@ function serveStatic(res, pathname) {
 }
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, 'http://x');
-  if (req.method === 'POST' && url.pathname.startsWith('/api/')) return serve(url.pathname.slice(5), req, res);
-  if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(res, url.pathname);
-  res.writeHead(405); res.end();
+  if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
+  serveStatic(res, new URL(req.url, 'http://x').pathname);
 });
 
 server.listen(PORT, () => console.log('Gift Draw running on http://localhost:' + PORT));

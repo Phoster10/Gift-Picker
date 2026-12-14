@@ -10,29 +10,30 @@ With an odd number of players, one trio gifts in a circle.
 node server.js
 ```
 
-Open http://localhost:3000 (set `PORT` to change). Needs Node 18+ and no `npm install`.
-Locally, rooms are kept in memory.
+Open http://localhost:3000 (set `PORT` to change). Needs Node 16+ and no `npm install`.
 
-## Deploy to Vercel
+## Deploy
 
-Vercel's functions don't share memory, so rooms are stored in Upstash Redis.
+Import the repository into Vercel. There is no database and nothing to configure: it serves `public/`.
+Any other static host works too.
 
-1. Import this repository into Vercel. No build settings are needed.
-2. In the project, open **Storage**, add **Upstash for Redis** and connect it to the project.
-   This sets `KV_REST_API_URL` and `KV_REST_API_TOKEN`.
-3. Redeploy so the new variables take effect.
+## How players connect
 
-Each open tab asks for updates every 1 to 3 seconds, which counts against your Vercel and
-Upstash usage limits. Hidden tabs stop asking.
+The host's browser holds the room, and the others connect to it directly (WebRTC, via
+[PeerJS](https://peerjs.com)). PeerJS's free public service introduces them to each other.
+
+- The host needs to keep the page open. Reloading it is fine; closing the room ends it.
+- Some strict networks block direct connections. Switching between Wi-Fi and mobile data can help.
+- If the PeerJS service is down, nobody can create or join rooms.
+- The host's device holds every number, so a technically minded host could look them up.
 
 ## What's where
 
 | Path | What it is |
 |---|---|
-| `server.js` | Local server: serves `public/` and the game API |
-| `api/[action].js` | The same game API as a Vercel function |
-| `lib/game.js` | Rooms and the draw |
-| `lib/store.js` | Room storage: Upstash Redis, or memory when running locally |
+| `server.js` | Serves `public/` for local play |
+| `public/js/game.js` | Rooms and the draw (runs in the host's browser) |
+| `public/js/net.js` | Connects the players to the host |
 | `public/index.html` | Page shell |
 | `public/css/styles.css` | All styling, responsive from phones to wide screens |
 | `public/js/app.js` | Screens, state, the reveal sequence, toasts and Pip's speech bubble |
@@ -40,7 +41,7 @@ Upstash usage limits. Hidden tabs stop asking.
 | `public/js/pip.js` | Pip mascot and logo mark as SVG (moods: happy, joy, wow, sleepy) |
 | `public/js/fx.js` | Synthesized sounds (no audio files) and confetti |
 | `public/img/` | Exported Pip artwork |
-| `public/vendor/` | Three.js r170 (MIT), stored locally so the game doesn't rely on a CDN |
+| `public/vendor/` | Three.js r170 and PeerJS 1.5.5 (both MIT), stored locally so the game doesn't rely on a CDN |
 
 ## Notes
 

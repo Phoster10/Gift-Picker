@@ -1,5 +1,6 @@
 import { pipSVG, pipMark } from './pip.js';
 import { sound, confetti } from './fx.js';
+import * as net from './net.js';
 
 const $app = document.getElementById('app');
 const $top = document.getElementById('topbar');
@@ -7,13 +8,16 @@ const $toasts = document.getElementById('toasts');
 const $overlay = document.getElementById('overlay');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-let sess = null, state = null, pollTimer = 0, error = '', busy = false;
+let sess = null, state = null, error = '', busy = false;
 let viewKey = '', lastRound = 0, connState = 'ok';
 let revealHold = false, pickBusy = false, peek = false, peekTimer = 0;
 let homeTab = null, form = { name: localStorage.getItem('giftdraw:name') || '', code: '' };
 let copied = '', copiedTimer = 0;
 const seenPlayers = new Set();
 try { sess = JSON.parse(localStorage.getItem('giftdraw') || 'null'); } catch (e) {}
+// An invite link to a different room wins over the room saved from last time.
+const invite = (new URLSearchParams(location.search).get('room') || '').toUpperCase();
+if (sess && invite && invite !== sess.room) sess = null;
 
 // ---------- 3D scene (optional: falls back to illustrations) ----------
 let scene = null;
@@ -77,17 +81,10 @@ const ICON = {
 const icon = n => h('span', { class: 'ico', html: ICON[n] });
 
 // ---------- networking ----------
-function post(path, data) {
-  return fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) })
-    .then(r => r.json().catch(() => ({})).then(j => {
-      if (!r.ok) throw Object.assign(new Error(j.error || 'The game server isn’t responding.'), { status: r.status, fromGame: !!j.error });
-      return j;
-    }), () => { throw new Error('Could not reach the server. Check your connection.'); });
-}
-function act(path, extra) {
+function act(action, extra) {
   error = '';
   const mine = sess;
-  return post(path, Object.assign({ room: mine.room, pid: mine.pid }, extra || {}))
+  return net.request(action, extra)
     .then(j => { if (mine === sess) apply(j.state); return j; })
     .catch(e => { error = e.message; sound.error(); toast(e.message, 'bad'); render(); throw e; });
 }
@@ -95,10 +92,10 @@ function enter(j) {
   sess = { room: j.room, pid: j.pid };
   localStorage.setItem('giftdraw', JSON.stringify(sess));
   history.replaceState(null, '', '?room=' + j.room);
-  connect();
+  net.start(sess);
 }
 function leave(msg) {
-  clearTimeout(pollTimer);
+  net.stop();
   localStorage.removeItem('giftdraw'); sess = null; state = null; revealHold = false;
   seenPlayers.clear(); viewKey = ''; connState = 'ok';
   history.replaceState(null, '', location.pathname);
@@ -106,30 +103,21 @@ function leave(msg) {
   if (msg) { error = msg; toast(msg, 'bad'); }
   render();
 }
-// Replies can arrive out of order, so only ever move to a newer version of the room.
-function apply(s) { if (s && (!state || s.v > state.v)) onState(s); }
+// Replies and updates can overlap, so only ever move to a newer version of the room.
+function apply(s) { if (sess && s && (!state || s.v > state.v)) onState(s); }
 
-// The room is kept up to date by asking the server every so often.
-const POLL_MS = { lobby: 1500, drawing: 1200, done: 3000 };
-function connect() {
-  clearTimeout(pollTimer);
-  const mine = sess;
-  const again = ms => { if (mine !== sess) return; clearTimeout(pollTimer); pollTimer = setTimeout(connect, ms); };
-  post('/api/state', { room: mine.room, pid: mine.pid, v: state ? state.v : 0 }).then(j => {
-    if (mine !== sess) return;
-    setConn('ok'); apply(j.state);
-    if (!document.hidden) again(POLL_MS[state.status]);
-  }, e => {
-    if (mine !== sess) return;
-    if (e.fromGame && [403, 404, 410].includes(e.status)) {
-      return leave(e.status === 410 ? e.message : state ? 'That room no longer exists.' : 'Room not found. It may have expired.');
-    }
-    setConn('lost'); again(3000);
-  });
-}
-// Hidden tabs stop asking, and catch up as soon as they're visible again.
-document.addEventListener('visibilitychange', () => { if (!sess) return; if (document.hidden) clearTimeout(pollTimer); else connect(); });
-window.addEventListener('pageshow', e => { if (e.persisted && sess) connect(); });
+net.listen({
+  state: s => { setConn('ok'); apply(s); },
+  status: setConn,
+  gone(message, kind) {
+    // If the host closes the room after the draw, keep the matches on screen.
+    if (kind === 'closed' && state && state.status === 'done') return toast(message, 'info');
+    // Another tab is running this room: leave its saved session alone.
+    if (kind === 'busy') { sess = null; state = null; error = message; return render(); }
+    leave(message);
+  },
+});
+window.addEventListener('pageshow', e => { if (e.persisted && sess) net.start(sess); });
 function setConn(s) { if (s !== connState) { connState = s; renderTop(); } }
 
 // ---------- state transitions ----------
@@ -150,7 +138,6 @@ function onState(s) {
     }
     const now = new Set(s.players.map(p => p.id));
     for (const p of prev.players) if (!now.has(p.id)) toast(p.name + ' left the room', 'info', p.name);
-    if (prev.hostId !== s.hostId && s.hostId === s.me) toast("You're the host now", 'info');
   }
 
   if (s.round !== lastRound && prev && prev.status !== 'lobby' && s.status === 'lobby') {
@@ -186,7 +173,7 @@ async function pickPaper(pos) {
   let release; const slot = new Promise(r => (release = r));
   queue(() => slot);
   try {
-    const j = await act('/api/pick', { pos });
+    const j = await act('pick', { pos });
     fly.then(() => showReveal(j.num)).then(release, release);
   } catch (e) {
     release();
@@ -337,8 +324,8 @@ function homeView() {
     fn().then(() => { busy = false; }, e => { busy = false; error = e.message; sound.error(); render(); });
   };
   const submit = guard(() => homeTab === 'join'
-    ? post('/api/join', { name: form.name, room: form.code }).then(enter)
-    : post('/api/create', { name: form.name }).then(enter));
+    ? net.join(form.name, form.code).then(enter)
+    : net.create(form.name).then(enter));
   const onKey = e => { if (e.key === 'Enter') submit(); };
   nameIn.addEventListener('keydown', onKey); codeIn.addEventListener('keydown', onKey);
   const tab = (id, label) => h('button', { class: 'tab' + (homeTab === id ? ' on' : ''), role: 'tab', 'aria-selected': String(homeTab === id), 'data-k': 'tab-' + id,
@@ -352,7 +339,7 @@ function homeView() {
       h('div', { class: 'card form-card' },
         h('div', { class: 'tabs', role: 'tablist' }, tab('join', 'Join a room'), tab('create', 'Start a new room')),
         h('label', { for: 'name' }, 'Your name'), nameIn,
-        homeTab === 'join' ? h('div', { class: 'field' }, h('label', { for: 'code' }, 'Room code'), codeIn) : h('p', { class: 'hint' }, 'You’ll be the host and get a code to share with everyone.'),
+        homeTab === 'join' ? h('div', { class: 'field' }, h('label', { for: 'code' }, 'Room code'), codeIn) : h('p', { class: 'hint' }, 'You’ll be the host and get a code to share. Keep this page open while everyone plays.'),
         h('button', { class: 'btn btn-red btn-lg btn-block' + (busy ? ' loading' : ''), 'data-k': 'go', disabled: busy, onclick: submit },
           busy ? 'One sec…' : homeTab === 'join' ? 'Join the fun' : 'Create my room'),
         h('div', { class: 'err', role: 'alert' }, error)),
@@ -376,7 +363,7 @@ function playerList(s, mode) {
       mode === 'drawing' ? h('span', { class: 'status' }, p.drawn ? [icon('check'), 'Drew'] : [h('i', { class: 'dots' }, h('i'), h('i'), h('i')), 'Choosing']) : null,
       mode === 'lobby' && host && p.id !== s.me
         ? h('button', { class: 'icon-btn kick', 'aria-label': 'Remove ' + p.name, title: 'Remove ' + p.name, 'data-k': 'kick-' + p.id,
-          onclick: () => confirmModal('Remove ' + p.name + '?', 'They’ll be taken out of this room. They can rejoin with the code.', 'Remove', () => act('/api/kick', { target: p.id }).catch(() => {})) }, icon('x'))
+          onclick: () => confirmModal('Remove ' + p.name + '?', 'They’ll be taken out of this room. They can rejoin with the code.', 'Remove', () => act('kick', { target: p.id }).catch(() => {})) }, icon('x'))
         : null);
   });
   if (mode === 'lobby') for (let i = s.players.length; i < s.min; i++) {
@@ -406,8 +393,9 @@ function lobbyView(s) {
         playerList(s, 'lobby')),
       host
         ? h('div', { class: 'cta' },
-            h('button', { class: 'btn btn-gold btn-xl btn-block shimmer', 'data-k': 'start', disabled: need > 0, onclick: () => act('/api/start').catch(() => {}) }, 'Start the draw'),
-            h('p', { class: 'hint center' }, need > 0 ? 'Need ' + plural(need, 'more player') + ' to start (minimum ' + s.min + ').' : 'Everyone here? Lock it in. Nobody can join once the draw starts.'))
+            h('button', { class: 'btn btn-gold btn-xl btn-block shimmer', 'data-k': 'start', disabled: need > 0, onclick: () => act('start').catch(() => {}) }, 'Start the draw'),
+            h('p', { class: 'hint center' }, need > 0 ? 'Need ' + plural(need, 'more player') + ' to start (minimum ' + s.min + ').' : 'Everyone here? Lock it in. Nobody can join once the draw starts.'),
+            h('p', { class: 'hint center' }, 'Your device is running the room, so keep this page open.'))
         : h('p', { class: 'waiting-note' }, h('i', { class: 'dots' }, h('i'), h('i'), h('i')), ' Waiting for ', h('strong', null, nameOf(s.hostId)), ' to start the draw'),
       h('div', { class: 'err', role: 'alert' }, error)),
     stage());
@@ -481,7 +469,7 @@ function doneView(s) {
         }))),
       h('div', { class: 'row wrap' },
         h('button', { class: 'btn btn-ghost', 'data-k': 'copyres', onclick: () => copyText(summary, 'res', 'Results') }, icon(copied === 'res' ? 'check' : 'copy'), copied === 'res' ? 'Copied!' : 'Copy results'),
-        host ? h('button', { class: 'btn btn-gold', 'data-k': 'again', onclick: () => confirmModal('Start a new round?', 'Everyone goes back to the lobby and these matches are cleared.', 'New round', () => act('/api/reset').catch(() => {})) }, 'Play again') : null),
+        host ? h('button', { class: 'btn btn-gold', 'data-k': 'again', onclick: () => confirmModal('Start a new round?', 'Everyone goes back to the lobby and these matches are cleared.', 'New round', () => act('reset').catch(() => {})) }, 'Play again') : null),
       !host ? h('p', { class: 'hint' }, 'The host can start another round.') : null,
       h('div', { class: 'err', role: 'alert' }, error)),
     stage('celebrate'));
@@ -501,8 +489,10 @@ function renderTop() {
       inRoom ? h('button', { class: 'btn btn-ghost btn-sm', onclick: onLeave }, 'Leave') : null));
 }
 function onLeave() {
-  if (state.status === 'lobby') {
-    confirmModal('Leave this room?', 'You can rejoin with the code as long as the draw hasn’t started.', 'Leave', () => { post('/api/leave', { room: sess.room, pid: sess.pid }).catch(() => {}); leave(); });
+  if (net.isHost()) {
+    confirmModal('Close this room?', 'Your device runs the room, so leaving ends it for everyone.', 'Close room', () => { net.closeRoom(); leave(); });
+  } else if (state.status === 'lobby') {
+    confirmModal('Leave this room?', 'You can rejoin with the code as long as the draw hasn’t started.', 'Leave', () => { net.request('leave').catch(() => {}).then(() => leave()); });
   } else if (state.status === 'drawing') {
     confirmModal('Leave mid-draw?', 'The draw is in progress — you won’t be able to rejoin it from this device and the others still need your pick.', 'Leave anyway', () => leave());
   } else {
@@ -552,4 +542,4 @@ window.addEventListener('scroll', syncStage, { passive: true });
 new ResizeObserver(syncStage).observe($app);
 
 render();
-if (sess) connect();
+if (sess) { toast('Reconnecting to your room…', 'info'); net.start(sess); }
